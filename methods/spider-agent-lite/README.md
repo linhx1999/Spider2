@@ -128,3 +128,31 @@ PyArrow、Matplotlib、Seaborn 和 Plotly。joblib 串行执行，Matplotlib 使
 SQL 使用上游 LOCAL_SQL_TEMPLATE 的查询函数，按数据传入参数。
 与官方 Docker 镜像相比，可用命令及包有差异，且没有独立的内核、PID 命名空间或整题磁盘配额。
 每次动作限时 200 秒，反馈截取前 40000 字符。此配置适用于受控实验，不能用于运行任意不可信服务。
+
+#### 分析实验结果
+
+新实验自动生成以下文件。所有时间戳使用 UTC，耗时用单调时钟测量，单位为秒。
+
+| 文件 | 分析用途 |
+| --- | --- |
+| `summary.json` | `wall_seconds` 记录从本地实验初始化到汇总写入前的耗时，含环境构建和自检，不含最终模板清理和评测。另存总量、按全部选中题目计算的平均值、终止原因与动作错误分布。 |
+| `tasks/<id>/metrics.json`、`analysis/tasks.csv` | 每题完成后先写入独立指标，批次结束后汇成一表。包括数据库、终止原因、步数、请求与动作统计、提交行数和 Token。 |
+| `analysis/requests.csv` | 每次 API 尝试一行，含请求编号、所属步骤、重试序号、累计裁剪轮数、状态、生成停止原因、解析动作、耗时和 Token。 |
+| `analysis/actions.csv` | 每个实际执行的动作一行，含动作类型、耗时、退出码、错误类别、观察长度与截断标记。 |
+| `evaluation/tasks.csv` | 运行评测脚本后生成。逐题指标附加本次实际参与评测的提交标志 `submitted` 和官方得分 `correct`。原始推理文件不含评分。 |
+
+用 `instance_id` 和 `step` 关联请求与动作。`request_id` 对应每题 `requests/001.json` 等原始文件。
+`steps` 为已有模型输出进入轨迹的步数，包含解析失败与重复动作。重试沿用同一步号，
+请求最终失败时可能没有对应轨迹。动作表只记录环境收到的动作，包含 Terminate。
+SQL 错误类别根据工具反馈识别，具体语句、完整请求和返回内容请查原始记录。
+
+每题 `elapsed_seconds` 从工作线程开始执行计至工作区清理结束，含重试等待，不含线程池排队。
+`request_seconds` 为所有尝试的客户端请求耗时之和，`retry_wait_seconds` 单独累计退避等待，
+`action_seconds` 累计环境动作耗时。并发时各题耗时之和不能作为批次总耗时。
+
+`reported_tokens` 仅累计服务已报告的用量，含最终未提交题目。推理和缓存 Token
+是输出和输入的细分，不能重复相加。`responses_missing_tokens` 统计正常返回中各字段的缺报次数，
+缺报的字段在 `mean_per_selected` 中留空。请求错误另计，服务未报告的消耗无法恢复。
+
+运行 `.venv/bin/python methods/spider-agent-lite/test_sqlite_metrics.py -v` 可使用模拟模型响应
+验证隔离执行、重试、统计及评测合并流程。

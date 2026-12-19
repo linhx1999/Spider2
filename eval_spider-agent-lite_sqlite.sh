@@ -43,7 +43,7 @@ failed = set(summary["failed_ids"])
 if len(ids) != selected or not failed <= ids:
     raise ValueError("Inconsistent task IDs in config.json and summary.json")
 submitted = set()
-correct = 0
+passed = set()
 # Evaluate only this batch's successful submissions, including for older runs
 # that accidentally published failed tasks or have stale prediction files.
 with tempfile.TemporaryDirectory(dir=run / "evaluation") as tmp:
@@ -59,10 +59,11 @@ with tempfile.TemporaryDirectory(dir=run / "evaluation") as tmp:
                         "--result_dir", clean, "--gold_dir", suite / "gold"], check=True)
         (clean.parent / "predictions-ids.csv").replace(correct_ids)
         with correct_ids.open(newline="") as stream:
-            correct = len({row["instance_id"].removeprefix("sf_")
-                           for row in csv.DictReader(stream)} & submitted)
+            passed = {row["instance_id"].removeprefix("sf_")
+                      for row in csv.DictReader(stream)} & submitted
     else:
         correct_ids.write_text("instance_id\n")
+correct = len(passed)
 report = {
     "run": run.name,
     "selected": selected,
@@ -74,6 +75,22 @@ report = {
     "accuracy_submitted": correct / len(submitted) if submitted else None,
 }
 report_path = run / "evaluation" / "metrics.json"
+# Keep labels out of inference artifacts. Older runs may lack task metrics.
+if "termination_counts" in summary:
+    details = run / "analysis" / "tasks.csv"
+    with details.open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    if len(rows) != selected or {row["instance_id"] for row in rows} != ids:
+        raise ValueError("Task metrics and evaluation IDs differ")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8-sig", newline="",
+                                     dir=report_path.parent, delete=False) as stream:
+        if rows:
+            writer = csv.DictWriter(stream, fieldnames=[*rows[0], "submitted", "correct"])
+            writer.writeheader()
+            for row in rows:
+                ident = row["instance_id"]
+                writer.writerow(dict(row, submitted=int(ident in submitted), correct=int(ident in passed)))
+    Path(stream.name).replace(report_path.with_name("tasks.csv"))
 with tempfile.NamedTemporaryFile(mode="w", dir=report_path.parent, delete=False) as stream:
     json.dump(report, stream, indent=2)
     stream.write("\n")

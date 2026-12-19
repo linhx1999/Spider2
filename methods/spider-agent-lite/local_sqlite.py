@@ -18,6 +18,7 @@ from tqdm import tqdm
 from spider_agent.agent.action import Bash, CreateFile, EditFile, LOCAL_DB_SQL, Terminate
 from spider_agent.agent.agents import PromptAgent
 from spider_agent.agent.sql_template import LOCAL_SQL_TEMPLATE
+from sqlite_metrics import TaskStats, action_error, elapsed, export, utc_now
 from task_runtime import TaskRuntime, build_runtime
 
 DATA = Path(__file__).resolve().parents[2] / "spider2-lite"
@@ -61,9 +62,14 @@ class LocalEnvironment:
         self.runtime = runtime
         self.cwd = "/workspace"
         self.events = []
+        self.step_number = 0
 
     def step(self, action):
-        event = {"action": str(action), "cwd": self.cwd}
+        start = time.monotonic()
+        event = dict(instance_id=self.task_config.get("instance_id"), step=self.step_number,
+                     started_at=utc_now(), action_type=type(action).__name__, exit_code=None,
+                     error_type=None)
+        cwd = self.cwd
         done = isinstance(action, Terminate)
         try:
             if done:
@@ -95,12 +101,17 @@ class LocalEnvironment:
             else:
                 raise ValueError(f"Unsupported local action: {action}")
         except subprocess.TimeoutExpired:
+            event["error_type"] = "timeout"
             obs = "Action execution time exceeded!"
         except Exception as exc:
+            event["error_type"] = type(exc).__name__
             obs = f"Error executing action: {exc}"
+        event.update(elapsed_seconds=elapsed(start), observation_chars=len(obs), truncated=len(obs) > 40000)
+        if not event["error_type"]:
+            event["error_type"] = action_error(event["action_type"], obs, event["exit_code"])
         if len(obs) > 40000:
             obs = obs[:40000] + "\n[Observation too long, truncated; Try other commands to get the left part.]"
-        self.events.append({**event, "observation": obs, "done": done})
+        self.events.append({**event, "action": str(action), "cwd": cwd, "observation": obs, "done": done})
         with (self.runtime.root.parent / "actions.jsonl").open("a") as stream:
             stream.write(json.dumps(self.events[-1], ensure_ascii=False) + "\n")
         return obs, done
@@ -125,13 +136,15 @@ def write_submission(workspace, answer, prediction):
             if not source.is_file():
                 raise ValueError("Missing or invalid CSV")
             with pd.read_csv(source, chunksize=10000) as rows:
-                if sum(len(chunk) for chunk in rows) == 0:
+                count = sum(len(chunk) for chunk in rows)
+                if count == 0:
                     raise ValueError("CSV contains only a header")
             shutil.copyfile(source, tmp)
         else:
             with tmp.open("w", newline="") as stream:
                 csv.writer(stream).writerows([["output"], [value]])
         tmp.replace(prediction)
+        return count if value.lower().endswith(".csv") else 1
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -145,7 +158,24 @@ def context_exceeded(exc):
             or "maximum context length" in message or "context length exceeded" in message)
 
 
-def run_task(task, args, client, output, template):
+def run_task(task, args, client, output, template, stats):
+    start = time.monotonic()
+    started_at = utc_now()
+    try:
+        execute_task(task, args, client, output, template, stats)
+    except Exception as exc:
+        ident = task["instance_id"]
+        task_dir = output / "tasks" / ident
+        task_dir.mkdir(exist_ok=True)
+        (output / "predictions" / (ident + ".csv")).unlink(missing_ok=True)
+        write_json(task_dir / "runtime_error.json", {"error": str(exc)})
+        stats.reason = "runtime_error"
+    row = stats.finish(started_at, start)
+    write_json(output / "tasks" / stats.ident / "metrics.json", row)
+    return row
+
+
+def execute_task(task, args, client, output, template, stats):
     ident = task["instance_id"]
     task_dir = output / "tasks" / ident
     task_dir.mkdir(mode=0o700)
@@ -153,14 +183,18 @@ def run_task(task, args, client, output, template):
     workspace = runtime.workspace
     requests = task_dir / "requests"
     requests.mkdir()
-    usages = []
     database = workspace / (task["db"] + ".sqlite")
 
     def call_local(payload):
+        step = len(agent.actions) + 1
+        previous = stats.requests[-1] if stats.requests else None
+        trim = previous["context_trim"] + 1 if previous and previous["step"] == step else 0
+        env.step_number = step
+        wait = 0
         # Retry the identical payload. Only PromptAgent may trim the history.
         for attempt in range(args.api_retries + 1):
             try:
-                return call_once(payload)
+                return call_once(payload, step, trim, attempt + 1, wait)
             except (APIConnectionError, APIStatusError) as exc:
                 if attempt == args.api_retries:
                     raise
@@ -173,35 +207,44 @@ def run_task(task, args, client, output, template):
                     except ValueError:
                         retry_after = 0
                     delay = min(60, max(delay, retry_after))
+                before = time.monotonic()
                 time.sleep(delay)
+                wait = elapsed(before)
 
-    def call_once(payload):
+    def call_once(payload, step, trim, attempt, wait):
         payload = dict(payload, stop=["Observation:", "\n\n\n\n", "\n \n \n"])
         extra = {}
         if args.enable_thinking is not None:
             extra["chat_template_kwargs"] = {"enable_thinking": args.enable_thinking == "true"}
         record = {"request": {**payload, **extra}, "response": None, "usage": None}
-        path = requests / f"{len(usages) + 1:03}.json"
+        number = len(stats.requests) + 1
+        record.update(instance_id=ident, request_id=number, step=step, api_attempt=attempt,
+                      context_trim=trim, retry_wait_seconds=wait, started_at=utc_now(),
+                      finish_reason=None, error_type=None, http_status=None)
+        path = requests / f"{number:03}.json"
         write_json(path, record)
         started = time.monotonic()
         try:
             completion = client.chat.completions.create(**payload, extra_body=extra)
             result = completion.model_dump(mode="json", exclude_unset=True)
             record.update(response=result, usage=result.get("usage"))
+            record["finish_reason"] = result["choices"][0].get("finish_reason")
             message = result["choices"][0]["message"]
             text = message["content"] or ""
             return True, re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
         except APIStatusError as exc:
-            record.update(error=str(exc), response=exc.response.text)
+            record.update(error=str(exc), response=exc.response.text, http_status=exc.status_code,
+                          error_type=type(exc).__name__)
             if context_exceeded(exc):
+                record["error_type"] = "context_length_exceeded"
                 return False, "context_length_exceeded"
             raise
         except Exception as exc:
-            record["error"] = str(exc)
+            record.update(error=str(exc), error_type=type(exc).__name__)
             raise
         finally:
-            usages.append(record["usage"])
-            record["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            record["elapsed_seconds"] = elapsed(started)
+            stats.record_request(record)
             write_json(path, record)
 
     env = LocalEnvironment(task, runtime)
@@ -219,16 +262,47 @@ def run_task(task, args, client, output, template):
         for path in workspace.iterdir():
             os.chown(path, runtime.uid, runtime.uid)
             path.chmod(0o600)
+        stats.reason = "agent_error"
         done, answer = agent.run()
         result.update(finished=done, result=answer)
         prediction = output / "predictions" / (ident + ".csv")
+        if not done:
+            if answer == "ERROR: Repeated action":
+                stats.reason = "repeated_action"
+            elif agent.actions.count(None) > 3:
+                stats.reason = "parse_limit"
+            else:
+                stats.reason = "step_limit"
+        else:
+            stats.reason = "invalid_submission"
         if not done or not answer.strip():
             raise ValueError("Agent did not terminate with an answer")
-        write_submission(workspace, answer, prediction)
+        stats.submit_rows = write_submission(workspace, answer, prediction)
+        stats.reason = "submitted"
         status = "ok"
     except Exception as exc:
         result["error"] = str(exc)
+        if stats.reason == "invalid_submission":
+            if isinstance(exc, pd.errors.EmptyDataError):
+                stats.reason = "empty_csv"
+            elif str(exc) == "CSV contains only a header":
+                stats.reason = "header_only"
+                stats.submit_rows = 0
+            elif str(exc) == "Missing or invalid CSV":
+                stats.reason = "missing_csv"
+        if stats.reason == "agent_error" and stats.requests:
+            error = stats.requests[-1]["error_type"]
+            if error:
+                stats.reason = "context_limit" if error == "context_length_exceeded" else "api_error"
     finally:
+        for request in stats.requests:
+            index = request["step"] - 1
+            parsed = agent.actions[index] if index < len(agent.actions) else None
+            request["parsed_action"] = type(parsed).__name__ if parsed and not request["error_type"] else None
+        stats.steps = len(agent.actions)
+        stats.parse_failures = agent.actions.count(None)
+        stats.actions = [{k: v for k, v in event.items() if k not in ("action", "observation", "cwd")}
+                         for event in env.events]
         write_json(task_dir / "result.json", {
             **result, "status": status, "uid": runtime.uid, **agent.get_trajectory(),
             "executed_actions": env.events,
@@ -237,10 +311,10 @@ def run_task(task, args, client, output, template):
             database.unlink(missing_ok=True)
         workspace.rename(task_dir / "workspace")
         shutil.rmtree(runtime.root)
-    return status, usages
 
 
 def run_local(args):
+    run_start = (utc_now(), time.monotonic())
     tasks = [t for line in (DATA / "spider2-lite.jsonl").read_text().splitlines()
              if (t := json.loads(line))["instance_id"].startswith("local")]
     if args.ids:
@@ -259,10 +333,11 @@ def run_local(args):
         template.mkdir()
         build_runtime(template)
         TaskRuntime(template, Path(tmp) / "check").check()
-        return run_batch(args, tasks, output, template)
+        return run_batch(args, tasks, output, template, run_start)
 
 
-def run_batch(args, tasks, output, template):
+def run_batch(args, tasks, output, template, run_start=None):
+    started_at, start = run_start or (utc_now(), time.monotonic())
     output.mkdir(mode=0o700)
     (output / "predictions").mkdir()
     (output / "tasks").mkdir()
@@ -275,32 +350,25 @@ def run_batch(args, tasks, output, template):
     with OpenAI(base_url=base_url, api_key=os.environ.get("OPENAI_API_KEY", "EMPTY"),
                 timeout=args.timeout, max_retries=0) as client:
         with ThreadPoolExecutor(args.workers) as pool:
-            futures = {pool.submit(run_task, task, args, client, output, template): task["instance_id"]
-                       for task in tasks}
+            stats = [TaskStats(t) for t in tasks]
+            futures = [pool.submit(run_task, task, args, client, output, template, item)
+                       for task, item in zip(tasks, stats)]
             results = {}
             for future in tqdm(as_completed(futures), total=len(tasks), desc="SQLite tasks", unit="task"):
-                ident = futures[future]
-                try:
-                    results[ident] = future.result()
-                except Exception as exc:
-                    # A setup/cleanup error must not discard the other tasks' results.
-                    task_dir = output / "tasks" / ident
-                    task_dir.mkdir(exist_ok=True)
-                    (output / "predictions" / (ident + ".csv")).unlink(missing_ok=True)
-                    write_json(task_dir / "runtime_error.json", {"error": str(exc)})
-                    results[ident] = ("error", [])
-    usages = [usage for _, samples in results.values() for usage in samples if usage is not None]
-    failed = [t["instance_id"] for t in tasks if results[t["instance_id"]][0] != "ok"]
-    totals = {}
-    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-        values = [u[key] for u in usages if isinstance(u.get(key), int)]
-        totals[key] = sum(values) if values else None
-    write_json(output / "summary.json", {
+                row = future.result()
+                results[row["instance_id"]] = row
+            rows = [results[item.ident] for item in stats]
+    failed = [row["instance_id"] for row in rows if row["termination"] != "submitted"]
+    metrics = export(output, stats, rows)
+    summary = {
+        **metrics, "started_at": started_at, "ended_at": utc_now(), "wall_seconds": elapsed(start),
         "selected": len(tasks),
         "predictions": len(list((output / "predictions").glob("*.csv"))),
         "successful_tasks": len(tasks) - len(failed),
         "failed_ids": failed,
-        "responses_with_usage": len(usages),
-        "reported_tokens": totals,
-    })
+    }
+    write_json(output / "summary.json", summary)
+    print(f"SQLite: {len(rows)} tasks, {summary['totals']['requests']} API requests, "
+          f"{summary['reported_tokens']['total_tokens']} reported tokens, "
+          f"{summary['wall_seconds']:.1f}s elapsed. Details: {output / 'analysis'}")
     return int(bool(failed))
