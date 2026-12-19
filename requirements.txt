@@ -1,0 +1,31 @@
+# Download the Spider2-Lite SQLite databases.
+gdown
+
+# Dependencies imported by spider2-lite/evaluation_suite/evaluate.py.
+google-cloud-bigquery
+pandas
+tqdm
+
+# Local Spider-Agent-Lite model client.
+openai>=1.109.1,<2.0
+socksio
+
+# SQLite task runtime (Linux, libseccomp.so.2).
+duckdb
+PyYAML
+pyseccomp
+
+# Local data analysis tools available to SQLite agents.
+numpy
+scipy
+scikit-learn
+statsmodels
+tabulate
+openpyxl
+matplotlib
+seaborn
+plotly
+pyarrow
+xgboost-cpu
+packaging
+tzdata
