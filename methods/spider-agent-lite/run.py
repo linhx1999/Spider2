@@ -9,7 +9,9 @@ import glob
 
 from tqdm import tqdm
 
-from spider_agent.envs.spider_agent import Spider_Agent_Env
+# cafb8673 原代码
+# from spider_agent.envs.spider_agent import Spider_Agent_Env
+# 仅在 test() 中导入 Docker 环境，让本地 SQLite 可独立运行。
 from spider_agent.agent.agents import PromptAgent
 
 
@@ -17,32 +19,61 @@ from spider_agent.agent.agents import PromptAgent
 logger = logging.getLogger("spider_agent")
 logger.setLevel(logging.DEBUG)
 
-datetime_str: str = datetime.datetime.now().strftime("%Y%m%d@%H%M%S")
+# cafb8673 原代码
+# datetime_str: str = datetime.datetime.now().strftime("%Y%m%d@%H%M%S")
+#
+# file_handler = logging.FileHandler(os.path.join("logs", "normal-{:}.log".format(datetime_str)), encoding="utf-8")
+# debug_handler = logging.FileHandler(os.path.join("logs", "debug-{:}.log".format(datetime_str)), encoding="utf-8")
+# stdout_handler = logging.StreamHandler(sys.stdout)
+# sdebug_handler = logging.FileHandler(os.path.join("logs", "sdebug-{:}.log".format(datetime_str)), encoding="utf-8")
+#
+# file_handler.setLevel(logging.INFO)
+# debug_handler.setLevel(logging.DEBUG)
+# stdout_handler.setLevel(logging.INFO)
+# sdebug_handler.setLevel(logging.DEBUG)
+#
+# formatter = logging.Formatter(
+#     fmt="\x1b[1;33m[%(asctime)s \x1b[31m%(levelname)s \x1b[32m%(module)s/%(lineno)d-%(processName)s\x1b[1;33m] \x1b[0m%(message)s")
+# file_handler.setFormatter(formatter)
+# debug_handler.setFormatter(formatter)
+# stdout_handler.setFormatter(formatter)
+# sdebug_handler.setFormatter(formatter)
+#
+# stdout_handler.addFilter(logging.Filter("spider_agent"))
+# sdebug_handler.addFilter(logging.Filter("spider_agent"))
+#
+# logger.addHandler(file_handler)
+# logger.addHandler(debug_handler)
+# logger.addHandler(stdout_handler)
+# logger.addHandler(sdebug_handler)
+# 仅 Docker 入口需要初始化 logs/ 下的日志文件。
+def configure_docker_logging():
+    datetime_str: str = datetime.datetime.now().strftime("%Y%m%d@%H%M%S")
 
-file_handler = logging.FileHandler(os.path.join("logs", "normal-{:}.log".format(datetime_str)), encoding="utf-8")
-debug_handler = logging.FileHandler(os.path.join("logs", "debug-{:}.log".format(datetime_str)), encoding="utf-8")
-stdout_handler = logging.StreamHandler(sys.stdout)
-sdebug_handler = logging.FileHandler(os.path.join("logs", "sdebug-{:}.log".format(datetime_str)), encoding="utf-8")
+    file_handler = logging.FileHandler(os.path.join("logs", "normal-{:}.log".format(datetime_str)), encoding="utf-8")
+    debug_handler = logging.FileHandler(os.path.join("logs", "debug-{:}.log".format(datetime_str)), encoding="utf-8")
+    stdout_handler = logging.StreamHandler(sys.stdout)
+    sdebug_handler = logging.FileHandler(os.path.join("logs", "sdebug-{:}.log".format(datetime_str)), encoding="utf-8")
 
-file_handler.setLevel(logging.INFO)
-debug_handler.setLevel(logging.DEBUG)
-stdout_handler.setLevel(logging.INFO)
-sdebug_handler.setLevel(logging.DEBUG)
+    file_handler.setLevel(logging.INFO)
+    debug_handler.setLevel(logging.DEBUG)
+    stdout_handler.setLevel(logging.INFO)
+    sdebug_handler.setLevel(logging.DEBUG)
 
-formatter = logging.Formatter(
-    fmt="\x1b[1;33m[%(asctime)s \x1b[31m%(levelname)s \x1b[32m%(module)s/%(lineno)d-%(processName)s\x1b[1;33m] \x1b[0m%(message)s")
-file_handler.setFormatter(formatter)
-debug_handler.setFormatter(formatter)
-stdout_handler.setFormatter(formatter)
-sdebug_handler.setFormatter(formatter)
+    formatter = logging.Formatter(
+        fmt="\x1b[1;33m[%(asctime)s \x1b[31m%(levelname)s \x1b[32m%(module)s/%(lineno)d-%(processName)s\x1b[1;33m] \x1b[0m%(message)s")
+    file_handler.setFormatter(formatter)
+    debug_handler.setFormatter(formatter)
+    stdout_handler.setFormatter(formatter)
+    sdebug_handler.setFormatter(formatter)
 
-stdout_handler.addFilter(logging.Filter("spider_agent"))
-sdebug_handler.addFilter(logging.Filter("spider_agent"))
+    stdout_handler.addFilter(logging.Filter("spider_agent"))
+    sdebug_handler.addFilter(logging.Filter("spider_agent"))
 
-logger.addHandler(file_handler)
-logger.addHandler(debug_handler)
-logger.addHandler(stdout_handler)
-logger.addHandler(sdebug_handler)
+    logger.addHandler(file_handler)
+    logger.addHandler(debug_handler)
+    logger.addHandler(stdout_handler)
+    logger.addHandler(sdebug_handler)
 #  }}} Logger Configs # 
 
 
@@ -59,7 +90,7 @@ def config() -> argparse.Namespace:
     
     parser.add_argument("--model", type=str, default="gpt-4o")
     parser.add_argument("--temperature", type=float, default=0.5)
-    parser.add_argument("--top_p", type=float, default=0.9)
+    parser.add_argument("--top_p", type=float, help="Docker only (default: 0.9)")
     parser.add_argument("--max_tokens", type=int, default=2500)
     parser.add_argument("--stop_token", type=str, default=None)
     
@@ -79,7 +110,26 @@ def config() -> argparse.Namespace:
     parser.add_argument("--sf_only", action="store_true")
     
     
+    parser.add_argument("--enable-thinking", choices=("true", "false"),
+                        help="Override the local model's chat template thinking mode")
+    parser.add_argument("--local-executor", action="store_true", help="Run SQLite agent actions on the host")
+    parser.add_argument("--ids", nargs="+", help="SQLite instance IDs for the local executor")
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--timeout", type=int, default=600, help="Local model request timeout")
+    parser.add_argument("--context-retries", type=int, default=3,
+                        help="Maximum local context trims per step (default: 3)")
+    parser.add_argument("--api-retries", type=int, default=3,
+                        help="Transient API retries per local request (default: 3)")
     args = parser.parse_args()
+    if args.local_executor:
+        if args.top_p is not None:
+            parser.error("--top_p is Docker-only. Local sampling uses the deployment defaults.")
+        if args.context_retries < 0:
+            parser.error("--context-retries must be non-negative")
+        if args.api_retries < 0:
+            parser.error("--api-retries must be non-negative")
+    elif args.top_p is None:
+        args.top_p = 0.9
 
     return args
 
@@ -89,6 +139,7 @@ def test(
     args: argparse.Namespace,
     test_all_meta: dict = None
 ) -> None:
+    from spider_agent.envs.spider_agent import Spider_Agent_Env
     scores = []
     
     # log args
@@ -238,4 +289,10 @@ def test(
 if __name__ == '__main__':
     args = config()
     
+    # cafb8673 原代码
+    # test(args)
+    if args.local_executor:
+        from local_sqlite import run_local
+        sys.exit(run_local(args))
+    configure_docker_logging()
     test(args)

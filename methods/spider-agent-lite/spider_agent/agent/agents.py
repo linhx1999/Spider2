@@ -10,8 +10,13 @@ from io import BytesIO
 from typing import Dict, List
 from spider_agent.agent.prompts import BIGQUERY_SYSTEM, LOCAL_SYSTEM, DBT_SYSTEM, SNOWFLAKE_SYSTEM, REFERENCE_PLAN_SYSTEM
 from spider_agent.agent.action import Action, Bash, Terminate, CreateFile, EditFile, LOCAL_DB_SQL, BIGQUERY_EXEC_SQL, SNOWFLAKE_EXEC_SQL, BQ_GET_TABLES, BQ_GET_TABLE_INFO, BQ_SAMPLE_ROWS
-from spider_agent.envs.spider_agent import Spider_Agent_Env
-from spider_agent.agent.models import call_llm
+# cafb8673 原代码
+# from spider_agent.envs.spider_agent import Spider_Agent_Env
+# from spider_agent.agent.models import call_llm
+# 本地执行器注入模型调用，避免加载 Docker 和其他模型的 SDK。
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from spider_agent.envs.spider_agent import Spider_Agent_Env
 
 
 from openai import AzureOpenAI
@@ -32,9 +37,18 @@ class PromptAgent:
         temperature=0.5,
         max_memory_length=10,
         max_steps=15,
-        use_plan=False
+        # cafb8673 原代码
+        # use_plan=False
+        use_plan=False,
+        llm_call=None,
+        context_retries=None
     ):
         
+        if llm_call is None:
+            from spider_agent.agent.models import call_llm
+            llm_call = call_llm
+        self.llm_call = llm_call
+        self.context_retries = context_retries
         self.model = model
         self.max_tokens = max_tokens
         self.top_p = top_p
@@ -53,7 +67,9 @@ class PromptAgent:
         self.work_dir = "/workspace"
         self.use_plan = use_plan
         
-    def set_env_and_task(self, env: Spider_Agent_Env):
+    # cafb8673 原代码
+    # def set_env_and_task(self, env: Spider_Agent_Env):
+    def set_env_and_task(self, env: "Spider_Agent_Env"):
         self.env = env
         self.thoughts = []
         self.responses = []
@@ -104,6 +120,7 @@ class PromptAgent:
             , "The number of observations and actions should be the same."
 
         status = False
+        trims = 0
         while not status:
             messages = self.history_messages.copy()
             messages.append({
@@ -115,16 +132,22 @@ class PromptAgent:
                     }
                 ]
             })  
-            status, response = call_llm({
+            payload = {
                 "model": self.model,
                 "messages": messages,
                 "max_tokens": self.max_tokens,
-                "top_p": self.top_p,
                 "temperature": self.temperature
-            })
+            }
+            if self.top_p is not None:
+                payload["top_p"] = self.top_p
+            status, response = self.llm_call(payload)
             response = response.strip()
             if not status:
                 if response in ["context_length_exceeded","rate_limit_exceeded","max_tokens","unknown_error"]:
+                    if self.context_retries is not None:
+                        if trims >= self.context_retries or len(self.history_messages) < 3:
+                            raise RuntimeError(f"{response} after {trims} context trims")
+                        trims += 1
                     self.history_messages = [self.history_messages[0]] + self.history_messages[3:]
                 else:
                     raise Exception(f"Failed to call LLM, response: {response}")
