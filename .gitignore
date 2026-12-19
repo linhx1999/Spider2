@@ -1,3 +1,7 @@
+/.venv/
+/.env
+/.env.local
+outputs
 
 spider2-dbt/evaluation_suite/*
 spider2-dbt/release_spider2/spider2c.jsonl
@@ -134,6 +138,7 @@ spider2/bigquery_credential.json
 
 
 # local DB
+spider2-lite/resource/databases/*.sqlite
 spider2-lite/resource/databases/spider2-localdb
 
 
